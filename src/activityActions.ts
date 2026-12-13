@@ -1,21 +1,23 @@
 /**
- * Activity tools for the AI Copilot: the same overlays the Activities panel
- * offers (src/activities.ts), so the Copilot can build a post *about a
- * workout* end-to-end — find the activity, then lay its pre-drawn numbers,
- * route, splits or PB stamp over the user's photo as ordinary, editable image
- * layers.
+ * Activity tools for the AI Copilot: the same overlay pieces the Activities
+ * panel offers (src/activities.ts), so the Copilot can build a post *about a
+ * workout* end-to-end — find the session, then have the site draw its numbers,
+ * route, splits or PB celebration over the user's photo as ordinary, editable
+ * image layers.
  */
 
 import { editorActions, type EditorTool } from './actions';
 import { addImageAsset } from './assets';
 import {
-  cardSummary,
-  fetchImage,
+  activitySummary,
   findActivity,
+  getRenderer,
   listActivities,
   overlayBox,
-  overlayPieces,
-  type ActivityCard,
+  type Activity,
+  type Fade,
+  type Piece,
+  type Style,
   type Tone,
 } from './activities';
 
@@ -31,58 +33,47 @@ async function blobToLayer(blob: Blob, name: string, box: Box): Promise<string> 
   return editorActions.addImage(asset.id, { ...box, name });
 }
 
-/** What the model gets back from a load: the pieces it can place, by id. */
+/** What the model gets back from a load: the pieces it can place, by id, and the style choices. */
 export interface LoadedActivity {
   activityId: string;
   title: string;
   summary: string;
-  pieces: { piece: string; label: string; layout: boolean; tones: Tone[] }[];
-  hasCard: boolean;
-}
-
-function describe(card: ActivityCard): LoadedActivity {
-  return {
-    activityId: card.id,
-    title: card.title,
-    summary: cardSummary(card),
-    pieces: overlayPieces(card).map((p) => ({ piece: p.piece, label: p.label, layout: p.layout, tones: Object.keys(p.tones) as Tone[] })),
-    hasCard: !!card.image,
-  };
+  pieces: { piece: string; name: string; family: string }[];
+  fonts: string[];
 }
 
 export const activityActions = {
-  /** Recent activities (and every race) that have overlays, newest first. */
+  /** Sessions on the site (activities and roundups), newest first. */
   async list(limit = 15) {
-    const cards = await listActivities();
-    return cards.slice(0, Math.max(1, Math.min(limit, 50))).map((c) => ({ activityId: c.id, title: c.title, summary: cardSummary(c), date: c.date }));
+    const list = await listActivities();
+    return list.slice(0, Math.max(1, Math.min(limit, 50))).map((c) => ({ activityId: c.id, title: c.title, summary: activitySummary(c), date: c.date }));
   },
 
-  /** One activity's placeable overlays. */
+  /** One session's placeable pieces (only those that render for it). */
   async load(ref: string): Promise<LoadedActivity> {
-    return describe(await findActivity(ref));
+    const a = await findActivity(ref);
+    const r = getRenderer();
+    const [{ fonts }, pieces] = await Promise.all([r.ready(), r.pieces(a.id)]);
+    return {
+      activityId: a.id,
+      title: a.title,
+      summary: activitySummary(a),
+      pieces: pieces.map((p: Piece) => ({ piece: p.id, name: p.name, family: p.fam })),
+      fonts: fonts.map((f) => f.id),
+    };
   },
 
-  /** Place one overlay piece (or layout) in a tone. Returns the new layer id. */
-  async addOverlay(ref: string, piece: string, tone: Tone = 'light', box: Box = {}): Promise<string> {
-    const card = await findActivity(ref);
-    const p = overlayPieces(card).find((x) => x.piece === piece);
-    if (!p) {
-      throw new Error(`No overlay "${piece}" on ${card.id}. Available: ${overlayPieces(card).map((x) => x.piece).join(', ')}.`);
-    }
-    const o = p.tones[tone] ?? p.tones.light ?? p.tones.dark;
-    if (!o) throw new Error(`Overlay "${piece}" has no image.`);
+  /** Have the site draw one piece in a style and place it. Returns the new layer id. */
+  async addOverlay(ref: string, piece: string, style: Style = {}, box: Box = {}): Promise<string> {
+    const a: Activity = await findActivity(ref);
+    const r = getRenderer();
+    const pieces = await r.pieces(a.id);
+    const p = pieces.find((x) => x.id === piece);
+    if (!p) throw new Error(`No piece "${piece}" for ${a.id}. Available: ${pieces.map((x) => x.id).join(', ')}.`);
+    const img = await r.render(a.id, p.id, style);
     const { design } = editorActions.getState();
-    const placed = { ...overlayBox({ ...o, layout: p.layout }, design.width, design.height), ...box };
-    return blobToLayer(await fetchImage(o.url), `${card.title} · ${p.label}`, placed);
-  },
-
-  /** Place the activity's full Story share card (with its own background). */
-  async addCard(ref: string, box: Box = {}): Promise<string> {
-    const card = await findActivity(ref);
-    if (!card.image) throw new Error(`${card.id} has no share card.`);
-    const { design } = editorActions.getState();
-    const placed = { ...overlayBox({ w: 1080, h: 1920, layout: true }, design.width, design.height), ...box };
-    return blobToLayer(await fetchImage(card.image), `${card.title} · card`, placed);
+    const placed = { ...overlayBox(img, design.width, design.height), ...box };
+    return blobToLayer(img.blob, `${a.title} · ${p.name}`, placed);
   },
 };
 
@@ -103,7 +94,7 @@ export const ACTIVITY_TOOLS: EditorTool[] = [
   {
     name: 'activity_list',
     description:
-      "List the user's recent activities (and every race) that have ready-made overlays, newest first, with ids and one-line summaries.",
+      "List the user's sessions on james.ripixel.co.uk/life (workouts, races, and weekly/monthly roundups), newest first, with ids and one-line summaries.",
     parameters: {
       type: 'object',
       properties: { limit: num('How many (default 15, max 50).') },
@@ -113,7 +104,7 @@ export const ACTIVITY_TOOLS: EditorTool[] = [
   {
     name: 'activity_load',
     description:
-      'Load one activity (id from activity_list, its slug, or its james.ripixel.co.uk/life page URL) and return the overlays that can be placed: layouts (layout-story, layout-square: the whole stats card with a transparent background, to cover a full-bleed photo) and pieces (title, stats, badge = the PB / vs-PB stamp, route, splits, chart, sets, prs, hr, sports, calendar…), each in a light and/or dark tone.',
+      'Load one session (id from activity_list, its slug, or its james.ripixel.co.uk/life page URL) and return the transparent overlay pieces the site can draw for it, by id and family (words, numbers, pb, stamps, charts, runs, strength, hyrox, classes, roundups), plus the font ids.',
     parameters: {
       type: 'object',
       properties: { activity: str('Activity id, slug or page URL.') },
@@ -124,34 +115,27 @@ export const ACTIVITY_TOOLS: EditorTool[] = [
   {
     name: 'activity_add_overlay',
     description:
-      'Place one transparent overlay on the active page as an image layer. Use tone "light" (white with a shadow) on most photos and "dark" (ink with a white halo) on bright ones. Layouts fill the canvas; pieces are centred at their natural size unless you pass a box. Returns the layer id; refine with place_image. These are real numbers drawn by the site: never redraw them as text.',
+      'Have the site draw one transparent overlay piece and place it on the active page as an image layer. Tone "light" (white with a shadow) suits most photos, "dark" (ink with a white halo) bright ones; fade "glow" or "band" puts a soft shade behind it so it reads on busy photos. Centred at its natural size unless you pass a box. Returns the layer id; refine with place_image. These are real numbers drawn by the site: never redraw them as text.',
     parameters: {
       type: 'object',
       properties: {
         activity: str('Activity id, slug or page URL.'),
-        piece: str('A piece id from activity_load, e.g. "layout-story", "stats", "route".'),
+        piece: str('A piece id from activity_load.'),
         tone: { type: 'string', description: 'light | dark (default light).', enum: ['light', 'dark'] },
+        font: str('A font id from activity_load (default the first, "zine").'),
+        fade: { type: 'string', description: 'none | glow | band (default none).', enum: ['none', 'glow', 'band'] },
         ...boxProps,
       },
       required: ['activity', 'piece'],
     },
     run: (a) => {
-      const { activity, piece, tone, ...box } = a;
-      return activityActions.addOverlay(activity as string, piece as string, (tone as Tone) ?? 'light', box as Box);
-    },
-  },
-  {
-    name: 'activity_add_card',
-    description:
-      "Place the activity's finished Story share card (its own photo or colour background, not transparent) on the active page. Returns the layer id.",
-    parameters: {
-      type: 'object',
-      properties: { activity: str('Activity id, slug or page URL.'), ...boxProps },
-      required: ['activity'],
-    },
-    run: (a) => {
-      const { activity, ...box } = a;
-      return activityActions.addCard(activity as string, box as Box);
+      const { activity, piece, tone, font, fade, ...box } = a;
+      return activityActions.addOverlay(
+        activity as string,
+        piece as string,
+        { tone: (tone as Tone) ?? 'light', font: font as string | undefined, fade: (fade as Fade) ?? 'none' },
+        box as Box,
+      );
     },
   },
 ];
